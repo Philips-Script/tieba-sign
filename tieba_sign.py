@@ -1,76 +1,93 @@
 import os
-import requests
 import sys
+import requests
+import re
+import json
 
-# 从 GitHub Secrets 环境变量中获取 BDUSS
+# 1. 从 GitHub Secrets 获取 BDUSS (请确保您在仓库设置里配置了 BDUSS)
 BDUSS = os.environ.get("BDUSS")
+
 if not BDUSS:
-    print("❌ 错误：未找到 BDUSS 环境变量，请检查 Secrets 配置！")
+    print("❌ 致命错误: 未检测到 BDUSS 环境变量，请检查 GitHub Secrets 配置！")
     sys.exit(1)
 
-# 构造纯净的 Cookie 请求头
+# 2. 构造纯净的请求头 (强制使用 HTTPS 和 现代浏览器 UA)
 headers = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     "Cookie": f"BDUSS={BDUSS}",
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    "Referer": "https://tieba.baidu.com/",
+    "Origin": "https://tieba.baidu.com"
 }
 
 def get_tbs():
-    """获取贴吧防重放令牌 tbs"""
-    url = "http://tieba.baidu.com/dc/common/tbs"
+    """获取签到必需的 tbs 防重放令牌"""
+    url = "https://tieba.baidu.com/dc/common/tbs"
     try:
-        res = requests.get(url, headers=headers).json()
-        return res.get("tbs", "")
-    except Exception as e:
-        print(f"❌ 获取 tbs 失败: {e}")
-        return ""
-
-def get_followed_forums():
-    """获取关注的贴吧列表"""
-    url = "http://c.tieba.baidu.com/i/i/forum"
-    try:
-        res = requests.get(url, headers=headers).json()
-        forums = res.get("like_forum", [])
-        return [forum["forum_name"] for forum in forums]
-    except Exception as e:
-        print(f"❌ 获取贴吧列表失败: {e}")
-        return []
-
-def sign_in(forum_name, tbs):
-    """执行签到"""
-    url = "http://tieba.baidu.com/sign/add"
-    data = {
-        "ie": "utf-8",
-        "kw": forum_name,
-        "tbs": tbs
-    }
-    try:
-        res = requests.post(url, headers=headers, data=data).json()
-        if res.get("no") == 0:
-            print(f"✅ 【{forum_name}】签到成功！")
-        elif "已经签过" in res.get("error", ""):
-            print(f"⚠️ 【{forum_name}】今日已签到。")
+        resp = requests.get(url, headers=headers, timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("is_login") == 1:
+            return data.get("tbs")
         else:
-            print(f"❌ 【{forum_name}】签到失败: {res.get('error')}")
+            print("❌ 致命错误: Cookie 已失效，百度返回未登录状态！")
+            sys.exit(1)
     except Exception as e:
-        print(f"❌ 【{forum_name}】请求异常: {e}")
+        print(f"❌ 致命错误: 获取 tbs 失败 -> {e}")
+        sys.exit(1)
 
-def main():
-    print("🚀 开始执行贴吧自动签到...")
-    tbs = get_tbs()
-    if not tbs:
-        print("❌ 无法获取 tbs，可能是 BDUSS 已失效，请重新获取！")
-        return
+def get_forums():
+    """获取关注的贴吧列表 (使用官方 Web JSON 接口)"""
+    url = "https://tieba.baidu.com/mo/q/newmoindex"
+    try:
+        resp = requests.get(url, headers=headers, timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
         
-    forums = get_followed_forums()
-    if not forums:
-        print("❌ 未获取到关注的贴吧，请检查账号状态。")
-        return
+        # 官方接口返回的数据结构在 data['like_forum'] 里
+        forums_data = data.get("data", {}).get("like_forum", [])
         
-    print(f"📋 共获取到 {len(forums)} 个关注的贴吧，准备签到...")
-    for forum in forums:
-        sign_in(forum, tbs)
+        # 过滤出未签到的贴吧 (is_sign == 0)
+        unsigned_forums = [f["forum_name"] for f in forums_data if f.get("is_sign") == 0]
+        return unsigned_forums
+    except Exception as e:
+        print(f"❌ 致命错误: 获取贴吧列表失败 -> {e}")
+        sys.exit(1)
+
+def sign_in(tbs, forum_name):
+    """执行单个贴吧签到"""
+    url = "https://tieba.baidu.com/sign/add"
+    data = {"ie": "utf-8", "kw": forum_name, "tbs": tbs}
+    try:
+        resp = requests.post(url, headers=headers, data=data, timeout=10)
+        resp.raise_for_status()
+        result = resp.json()
         
-    print("🎉 全部签到流程执行完毕！")
+        if result.get("no") == 0:
+            print(f"✅ [{forum_name}] 签到成功！")
+        elif "已经签过" in result.get("error", ""):
+            print(f"⚠️ [{forum_name}] 今日已签到。")
+        else:
+            print(f"❌ [{forum_name}] 签到失败: {result.get('error', '未知错误')}")
+    except Exception as e:
+        print(f"❌ [{forum_name}] 签到异常: {e}")
 
 if __name__ == "__main__":
-    main()
+    print("🚀 开始执行贴吧自动签到...\n")
+    
+    # 获取令牌
+    tbs_token = get_tbs()
+    
+    # 获取未签到列表
+    forums = get_forums()
+    
+    if not forums:
+        print("ℹ️ 没有需要签到的贴吧（可能已全部签到）。")
+        sys.exit(0)
+        
+    print(f"📦 共获取到 {len(forums)} 个待签到的贴吧，开始执行...\n")
+    
+    # 循环签到
+    for forum in forums:
+        sign_in(tbs_token, forum)
+        
+    print("\n🎉 签到任务全部执行完毕！")
